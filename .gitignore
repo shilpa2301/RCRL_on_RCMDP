@@ -1,2 +1,9 @@
 *.log
 *.mp4
+# Cluster/slurm output files
+*.err
+*.out
+
+# Python cache
+__pycache__/
+*.pyc
