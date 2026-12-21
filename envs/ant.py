@@ -157,7 +157,7 @@ class AntCostPerturbed(AntEnv):
             max_steps: int = 500
     ):
         self._mujoco_initializing = True
-        self._mujoco_initializing = False
+        # self._mujoco_initializing = False
         self.sigma_gravity = sigma_gravity
         self._elapsed_steps = 0
         self.max_steps  = max_steps
