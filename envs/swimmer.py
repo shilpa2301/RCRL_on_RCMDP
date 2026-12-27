@@ -188,12 +188,18 @@ class SwimmerWithPosPerturbed(swimmer.SwimmerEnv):
     max_steps = 1000
 
     def __init__(self, sigma_viscosity: float = 0.0, max_steps: int = 1000, **kwargs):
-        super().__init__(**kwargs)
+        # 1. Set flag and variables BEFORE super().__init__ so the dummy step() doesn't crash
+        self._mujoco_initializing = True
         self.sigma_viscosity = sigma_viscosity
         self.max_steps       = max_steps
         self._elapsed_steps  = 0
+        self._base_viscosity = 0.1  # Temporary fallback for the dummy step
 
-        # Store the base viscosity from the XML (0.1 for swimmer.xml)
+        # 2. Call super (this will trigger a dummy step())
+        super().__init__(**kwargs)
+
+        # 3. Turn off flag and grab the real viscosity from the loaded XML model
+        self._mujoco_initializing = False
         self._base_viscosity = float(self.model.opt.viscosity)
 
         self.observation_space = Box(low=-np.inf, high=np.inf, shape=(10,), dtype=np.float64)
@@ -253,8 +259,8 @@ class SwimmerWithPosPerturbed(swimmer.SwimmerEnv):
 
 
     def step(self, action):
-        # ── 1. Optional viscosity perturbation ─────────────────────────────
-        if self.sigma_viscosity > 0.0:
+        # ── 1. Optional viscosity perturbation (Skip if initializing) ────────
+        if not getattr(self, "_mujoco_initializing", False) and self.sigma_viscosity > 0.0:
             perturbed = self._base_viscosity + self.np_random.normal(0.0, self.sigma_viscosity)
             self.model.opt.viscosity = max(0.0, perturbed)  # clamp non-negative
         
@@ -263,15 +269,12 @@ class SwimmerWithPosPerturbed(swimmer.SwimmerEnv):
         xposafter = self.sim.data.qpos[0]
         ob = self._get_obs()
         self._elapsed_steps += 1
+        
         if REWARD_TYPE == 'new':
-            reward, info = self.new_reward(xposbefore,
-                                           xposafter,
-                                           action)
+            reward, info = self.new_reward(xposbefore, xposafter, action)
         elif REWARD_TYPE == 'old':
-            reward, info = self.old_reward(xposbefore,
-                                           xposafter,
-                                           action)
-        # done = False
+            reward, info = self.old_reward(xposbefore, xposafter, action)
+            
         # ── 3. Cost — continuous excess-torque penalty ──────────────────────
         cost = float(np.maximum(np.max(np.abs(action)) - ACTION_TORQUE_THRESHOLD, 0.0))
 
@@ -279,7 +282,12 @@ class SwimmerWithPosPerturbed(swimmer.SwimmerEnv):
         truncated  = self._elapsed_steps >= self.max_steps
         terminated = False
 
+        # shilpa windows only: return 4 items if initializing
+        if getattr(self, "_mujoco_initializing", False):
+            return ob, reward, truncated or terminated, info
+
         return ob, reward, cost, truncated, terminated, info
+
 
 REWARD_TYPE = "old"
 ACTION_TORQUE_THRESHOLD = 0.5
