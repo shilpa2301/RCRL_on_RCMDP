@@ -95,7 +95,7 @@ class Actor_Gaussian(nn.Module):
         self.mean_layer = nn.Linear(args.hidden_width, args.action_dim)
 
         self.log_std = nn.Parameter(torch.full((1, args.action_dim), -1.0))
-        self.LOG_STD_MIN = -5.0
+        self.LOG_STD_MIN = -2.0
         self.LOG_STD_MAX = 1.0
 
         self.activate_func = [nn.ReLU(), nn.ReLU(), nn.Tanh()][args.use_tanh]
@@ -475,222 +475,264 @@ class Robust_RCAC_NPG:
         )
         return lse
 
-    def update(self, replay_buffer, total_steps):
-        s, a, a_logprob, r, c, s_, dw, done = replay_buffer.numpy_to_tensor()
-        
-        # ====================================================================
-        # 1. Rollout & Evaluation (Step 1 in LaTeX)
-        # ====================================================================
-        r_np = r.flatten().numpy()
-        c_np = c.flatten().numpy()
-        done_np = done.flatten().numpy()
-        
-        traj_returns, traj_peak_costs = [], []
-        current_return, current_peak = 0.0, float('-inf')
-        
-        for i in range(len(done_np)):
-            current_return += r_np[i]
-            if c_np[i] > current_peak:
-                current_peak = c_np[i]
-                
-            if done_np[i] == 1.0:
+    def update(self, replay_buffer, total_steps, writer=None):
+            s, a, a_logprob, r, c, s_, dw, done = replay_buffer.numpy_to_tensor()
+            
+            # ====================================================================
+            # 1. Rollout & Evaluation (Step 1 in LaTeX)
+            # ====================================================================
+            r_np = r.flatten().numpy()
+            c_np = c.flatten().numpy()
+            done_np = done.flatten().numpy()
+            
+            traj_returns, traj_peak_costs = [], []
+            current_return, current_peak = 0.0, float('-inf')
+            
+            for i in range(len(done_np)):
+                current_return += r_np[i]
+                if c_np[i] > current_peak:
+                    current_peak = c_np[i]
+                    
+                if done_np[i] == 1.0:
+                    traj_returns.append(current_return)
+                    traj_peak_costs.append(current_peak)
+                    current_return, current_peak = 0.0, float('-inf')
+                    
+            if current_return != 0.0 or current_peak != float('-inf'):
                 traj_returns.append(current_return)
                 traj_peak_costs.append(current_peak)
-                current_return, current_peak = 0.0, float('-inf')
                 
-        if current_return != 0.0 or current_peak != float('-inf'):
-            traj_returns.append(current_return)
-            traj_peak_costs.append(current_peak)
+            # --- SHIFT FOR HALFCHEETAH: Max score is ~4000, so we shift by 5000 ---
+            J_val = 5000.0 - np.mean(traj_returns)
+    
+            W_val = np.mean(traj_peak_costs)
             
-        J_val = -np.mean(traj_returns)
-        W_val = np.mean(traj_peak_costs)
-        
-        # LaTeX: \hat{F}^t = \max\{\hat{J}/\beta, \hat{W} - b\}
-        J_scaled = J_val / self.beta
-        W_scaled = W_val - self.persistent_eps
-        
-        F_t = max(J_scaled, W_scaled)
-        
-        # LaTeX: \hat{\Delta} = \hat{J}/\beta - (\hat{W} - b)
-        delta_hat = J_scaled - W_scaled
-        # ====================================================================
-
-        for _ in range(self.K_epochs):
-           
+            J_scaled = J_val / self.beta
+            W_scaled = W_val - self.persistent_eps
+            
+            F_t = max(J_scaled, W_scaled)
+            delta_hat = J_scaled - W_scaled
+            
+            print(f"\n[{total_steps}] --- UPDATE START ---")
+            print(f"Warm Start: {'ON (theta_star=1.0)' if self.warm_start_flag == 0 else 'OFF (Dynamic theta_star)'}")
+            print(f"Rollout -> J_val (Neg Return): {J_val:.4f}, W_val (Peak Cost): {W_val:.4f}")
+            print(f"Scaled  -> J_scaled: {J_scaled:.4f}, W_scaled: {W_scaled:.4f}, F_t: {F_t:.4f}, delta_hat: {delta_hat:.4f}")
             # ====================================================================
-            # 2. Update Critics & Compute Advantages (Step 2 in LaTeX)
-            # ====================================================================
-            adv_r, adv_c = [], []
-            gae = 0
-            with torch.no_grad():
-                vs = self.Rcritic(s)
-                vs_ = self.Rcritic(s_)
-                vcs = self.Ccritic(s)
-                vcs_ = self.Ccritic(s_)
-
-                linear_layers = [l for l in self.Ccritic.children() if isinstance(l, nn.Linear)]
-                reg_norm_c = torch.norm(linear_layers[-1].weight, p=2)
-
-                cost_deltas = ((1 - self.gamma) * c + self.gamma * self.log_sum_exp_fn(c, (1.0 - dw) * vcs_) - vcs)  
-                adv_c_full = cost_deltas.clone() 
-                
-                # Use gamma_cost = 1.0 for undiscounted peak cost propagation
-                # gamma_cost = 1.0
-                # cost_deltas = ((1 - gamma_cost) * c + gamma_cost * self.log_sum_exp_fn(c, (1.0 - dw) * vcs_) - vcs)  
-                # adv_c_full = cost_deltas.clone()  
-
-
-                v_target_c = cost_deltas + vcs + self.weight_reg * reg_norm_c
-
-                linear_layers_r = [layer for layer in self.Rcritic.children() if isinstance(layer, nn.Linear)]
-                reg_norm_r = torch.norm(linear_layers_r[-1].weight, p=2)
-                
-                deltas = r + self.gamma * (1.0 - dw) * vs_ - vs
-                
-                for delta, d in zip(reversed(deltas.flatten().numpy()), reversed(done.flatten().numpy())):
-                    gae = delta + self.gamma * self.lamda * gae * (1.0 - d)
-                    adv_r.insert(0, gae)
-                adv_r_full = torch.tensor(adv_r, dtype=torch.float).view(-1, 1)
-                v_target_r = adv_r_full + vs + self.weight_reg * reg_norm_r
-
-            for index in BatchSampler(SubsetRandomSampler(range(self.batch_size)), self.mini_batch_size, False):
-                
-                if self.policy_dist == "Gaussian":
-                    a_logprob_now = self.actor.get_logprob_from_pre_tanh(s[index], a[index])
-                    dist_entropy = self.actor.entropy(s[index])
-                else:
-                    dist_now = self.actor.get_dist(s[index])
-                    dist_entropy = dist_now.entropy().view(-1, 1)
-                    a_logprob_now = dist_now.log_prob(a[index]).view(-1, 1)
-
-                ratios = torch.exp(a_logprob_now - a_logprob[index])
-
-                # MUST use RAW advantages to match the true gradients in LaTeX
-                adv_r_raw = adv_r_full[index]
-                adv_c_raw = adv_c_full[index]
-                # adv_c_raw = (adv_c_raw - adv_c_raw.mean()) / (adv_c_raw.std() + 1e-8)
-
-                # ==========================================================
-                # 3. Compute Branch Gradients (Step 3 in LaTeX)
-                # ==========================================================
-                # LaTeX: \hat{g}_J uses \hat{J}/\beta, so we divide advantage by beta
-                actor_loss_J = -(ratios * (adv_r_raw / self.beta)).mean() - self.entropy_coef * dist_entropy.mean()
-                self.optimizer_actor.zero_grad()
-                actor_loss_J.backward(retain_graph=True)
-                g_J = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in self.actor.parameters()]
-
-                # LaTeX: \hat{g}_W uses \hat{W}-b, so we use raw cost advantage
-                actor_loss_W = (ratios * adv_c_raw).mean() - self.entropy_coef * dist_entropy.mean()
-                self.optimizer_actor.zero_grad()
-                actor_loss_W.backward()
-                g_W = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in self.actor.parameters()]
-
-                g_J_flat = torch.cat([g.view(-1) for g in g_J])
-                g_W_flat = torch.cat([g.view(-1) for g in g_W])
-                
-                diff = g_J_flat - g_W_flat
-                dot_diff_W = torch.dot(diff, g_W_flat)
-                norm_diff_sq = torch.dot(diff, diff) + 1e-8
-
-                # ==========================================================
-                # 4. Safeguarded Policy Update (Step 4 in LaTeX)
-                # ==========================================================
-                original_actor_weights = copy.deepcopy(self.actor.state_dict())
-                mu = self.optimizer_actor.param_groups[0]['lr']
-                max_backtracks = 5
-                epsilon = 1e-4
-                
-                for backtrack_step in range(max_backtracks):
+    
+            printed_this_update = False
+    
+            for _ in range(self.K_epochs):
+               
+                # ====================================================================
+                # 2. Update Critics & Compute Advantages (Step 2 in LaTeX)
+                # ====================================================================
+                adv_r, adv_c = [], []
+                gae = 0
+                with torch.no_grad():
+                    vs = self.Rcritic(s)
+                    vs_ = self.Rcritic(s_)
+                    vcs = self.Ccritic(s)
+                    vcs_ = self.Ccritic(s_)
+    
+                    linear_layers = [l for l in self.Ccritic.children() if isinstance(l, nn.Linear)]
+                    reg_norm_c = torch.norm(linear_layers[-1].weight, p=2)
+    
+                    cost_deltas = ((1 - self.gamma) * c + self.gamma * self.log_sum_exp_fn(c, (1.0 - dw) * vcs_) - vcs)  
+                    adv_c_full = cost_deltas.clone() 
+    
+                    v_target_c = cost_deltas + vcs + self.weight_reg * reg_norm_c
+    
+                    linear_layers_r = [layer for layer in self.Rcritic.children() if isinstance(layer, nn.Linear)]
+                    reg_norm_r = torch.norm(linear_layers_r[-1].weight, p=2)
                     
-                    if self.warm_start_flag == 0:
-                        theta_star = 1.0 
+                    deltas = r + self.gamma * (1.0 - dw) * vs_ - vs
+                    
+                    for delta, d in zip(reversed(deltas.flatten().numpy()), reversed(done.flatten().numpy())):
+                        gae = delta + self.gamma * self.lamda * gae * (1.0 - d)
+                        adv_r.insert(0, gae)
+                    adv_r_full = torch.tensor(adv_r, dtype=torch.float).view(-1, 1)
+                    v_target_r = adv_r_full + vs + self.weight_reg * reg_norm_r
+    
+                for index in BatchSampler(SubsetRandomSampler(range(self.batch_size)), self.mini_batch_size, False):
+                    
+                    if self.policy_dist == "Gaussian":
+                        a_logprob_now = self.actor.get_logprob_from_pre_tanh(s[index], a[index])
+                        dist_entropy = self.actor.entropy(s[index])
                     else:
-                        # LaTeX: \vartheta^\star = clip(...)
-                        theta_star = (delta_hat - mu * dot_diff_W) / (mu * norm_diff_sq)
-                        theta_star = torch.clamp(theta_star, 0.0, 1.0).item()
-
-                    # Calculate theoretical step direction for the Taylor expansion
-                    step_dir = -(theta_star * g_J_flat + (1.0 - theta_star) * g_W_flat)
-                    theta_diff = mu * step_dir
-
-                    #==============AS PER CALCULATION OF THEORETICAL STEP DIRECTION
-                    # LaTeX: \hat{m}(\theta^+)
-                    # m_hat_J = J_scaled + torch.dot(g_J_flat, theta_diff).item()
-                    # m_hat_W = W_scaled + torch.dot(g_W_flat, theta_diff).item()
-                    # m_hat = max(m_hat_J, m_hat_W)
-                    
-                    # # LaTeX: \frac{1}{2\mu}\|\theta^+ - \theta_t\|^2
-                    # penalty = (1.0 / (2.0 * mu)) * torch.dot(theta_diff, theta_diff).item()
-                    
-                    # # LaTeX: \hat{\tau} = \min\{\hat{m}(\theta^+) + penalty, \hat{F}^t\} - 2\epsilon
-                    # # tau = min(m_hat + penalty, F_t) - 2 * epsilon
-                    # tau = m_hat + penalty - 2 * epsilon
-
-                    #+++++++++++++++++ Practical threshold for Adam Optimizer
-                    # Practical threshold for Adam Optimizer
-                    # We just require the new objective to not get worse than the current F_t
-                    tau = F_t + 1e-4
-
-
-                    # Apply gradient step
+                        dist_now = self.actor.get_dist(s[index])
+                        dist_entropy = dist_now.entropy().view(-1, 1)
+                        a_logprob_now = dist_now.log_prob(a[index]).view(-1, 1)
+    
+                    ratios = torch.exp(a_logprob_now - a_logprob[index])
+    
+                    adv_r_raw = adv_r_full[index]
+                    adv_c_raw = adv_c_full[index]
+    
+                    # --- NEW: Capture raw stats BEFORE normalization ---
+                    raw_adv_r_mean_val = adv_r_raw.mean().item()
+                    raw_adv_r_std_val = adv_r_raw.std().item()
+                    raw_adv_c_mean_val = adv_c_raw.mean().item()
+                    raw_adv_c_std_val = adv_c_raw.std().item()
+                    # ---------------------------------------------------
+    
+                    adv_r_raw = (adv_r_raw - adv_r_raw.mean()) / (adv_r_raw.std() + 1e-8)
+                    adv_c_raw = (adv_c_raw - adv_c_raw.mean()) / (adv_c_raw.std() + 1e-8)
+    
+                    # ==========================================================
+                    # 3. Compute Branch Gradients (Step 3 in LaTeX)
+                    # ==========================================================
+                    # actor_loss_J = -(ratios * (adv_r_raw / self.beta)).mean() - self.entropy_coef * dist_entropy.mean()
+                    actor_loss_J = -(ratios * adv_r_raw).mean() - self.entropy_coef * dist_entropy.mean()
+    
                     self.optimizer_actor.zero_grad()
-                    for p, gj, gw in zip(self.actor.parameters(), g_J, g_W):
-                        p.grad = theta_star * gj + (1.0 - theta_star) * gw
+                    actor_loss_J.backward(retain_graph=True)
+                    g_J = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in self.actor.parameters()]
+    
+                    actor_loss_W = (ratios * adv_c_raw).mean() - self.entropy_coef * dist_entropy.mean()
+                    self.optimizer_actor.zero_grad()
+                    actor_loss_W.backward()
+                    g_W = [p.grad.clone() if p.grad is not None else torch.zeros_like(p) for p in self.actor.parameters()]
+    
+                    g_J_flat = torch.cat([g.view(-1) for g in g_J])
+                    g_W_flat = torch.cat([g.view(-1) for g in g_W])
+                    
+                    diff = g_J_flat - g_W_flat
+                    dot_diff_W = torch.dot(diff, g_W_flat)
+                    norm_diff_sq = torch.dot(diff, diff) + 1e-8
+    
+                    # ==========================================================
+                    # 4. Safeguarded Policy Update (Step 4 in LaTeX)
+                    # ==========================================================
+                    original_actor_weights = copy.deepcopy(self.actor.state_dict())
+                    mu = self.optimizer_actor.param_groups[0]['lr']
+                    max_backtracks = 5
+                    
+                    F_plus = 0.0
+                    tau = 0.0
+    
+                    for backtrack_step in range(max_backtracks):
                         
-                    if self.use_grad_clip:
-                        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
-                    self.optimizer_actor.step()
-
-                    if self.warm_start_flag == 0:
-                        break 
-                        
-                    with torch.no_grad():
-                        if self.policy_dist == "Gaussian":
-                            new_logprob = self.actor.get_logprob_from_pre_tanh(s[index], a[index])
+                        if self.warm_start_flag == 0:
+                            theta_star = 1.0 
                         else:
-                            new_dist = self.actor.get_dist(s[index])
-                            new_logprob = new_dist.log_prob(a[index]).view(-1, 1)
-
-                        new_ratios = torch.exp(new_logprob - a_logprob[index])
+                            safe_norm = norm_diff_sq + 1e-8
+                            raw_theta = (delta_hat - mu * dot_diff_W) / (mu * safe_norm)
+                            
+                            if torch.is_tensor(raw_theta):
+                                theta_star = torch.clamp(raw_theta, 0.0, 1.0).item()
+                            else:
+                                theta_star = max(0.0, min(1.0, float(raw_theta)))
+    
+                        step_dir = -(theta_star * g_J_flat + (1.0 - theta_star) * g_W_flat)
+                        theta_diff = mu * step_dir
+    
+                        tau = F_t + 1e-4
+    
+                        self.optimizer_actor.zero_grad()
+                        for p, gj, gw in zip(self.actor.parameters(), g_J, g_W):
+                            p.grad = theta_star * gj + (1.0 - theta_star) * gw
+                            
+                        if self.use_grad_clip:
+                            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
+                        self.optimizer_actor.step()
+    
+                        if self.warm_start_flag == 0:
+                            break 
+                            
+                        with torch.no_grad():
+                            if self.policy_dist == "Gaussian":
+                                new_logprob = self.actor.get_logprob_from_pre_tanh(s[index], a[index])
+                            else:
+                                new_dist = self.actor.get_dist(s[index])
+                                new_logprob = new_dist.log_prob(a[index]).view(-1, 1)
+    
+                            new_ratios = torch.exp(new_logprob - a_logprob[index])
+                            
+                            ratio_diff = new_ratios - ratios
+                            expected_return_increase = (ratio_diff * adv_r_raw).mean().item()
+                            expected_cost_increase = (ratio_diff * adv_c_raw).mean().item()
+                            
+                            predicted_J_scaled = (J_val - expected_return_increase) / self.beta
+                            predicted_W_scaled = (W_val + expected_cost_increase) - self.persistent_eps
+                            F_plus = max(predicted_J_scaled, predicted_W_scaled)
+    
+                        if F_plus <= tau:
+                            break 
+                        else:
+                            self.actor.load_state_dict(original_actor_weights)
+                            mu = mu / 2.0 
+                    # ==========================================================
+    
+                    # Update Critics
+                    v_s = self.Rcritic(s[index])
+                    Rcritic_loss = F.mse_loss(v_target_r[index], v_s)
+                    self.optimizer_Rcritic.zero_grad()
+                    Rcritic_loss.backward()
+                    if self.use_grad_clip:
+                        torch.nn.utils.clip_grad_norm_(self.Rcritic.parameters(), 0.5)
+                    self.optimizer_Rcritic.step()
+                    
+                    v_cs = self.Ccritic(s[index])
+                    Ccritic_loss = F.mse_loss(v_target_c[index], v_cs)
+                    self.optimizer_Ccritic.zero_grad()
+                    Ccritic_loss.backward()
+                    if self.use_grad_clip:
+                        torch.nn.utils.clip_grad_norm_(self.Ccritic.parameters(), 0.5)
+                    self.optimizer_Ccritic.step()
+    
+                    if not printed_this_update:
+                        current_std = 0.0
+                        mean_grad_norm = 0.0
+                        std_grad_norm = 0.0
+    
+                        if self.policy_dist == "Gaussian":
+                            current_std = torch.exp(self.actor.log_std).mean().item()
+                            mean_grads = [p.grad.view(-1) for n, p in self.actor.named_parameters() if 'mean_layer' in n and p.grad is not None]
+                            mean_grad_norm = torch.norm(torch.cat(mean_grads)).item() if len(mean_grads) > 0 else 0.0
+                            std_grad_norm = torch.norm(self.actor.log_std.grad).item() if self.actor.log_std.grad is not None else 0.0
+    
+                        # --- Create a dictionary of all important stats ---
+                        self.last_diagnostics = {
+                            "J_val": J_val, "W_val": W_val,
+                            "J_scaled": J_scaled, "W_scaled": W_scaled,
+                            "theta_star": theta_star,
+                            "raw_adv_r_std": raw_adv_r_std_val,
+                            "raw_adv_c_std": raw_adv_c_std_val,
+                            "action_std": current_std,
+                            "g_J_norm": torch.norm(g_J_flat).item(),
+                            "g_W_norm": torch.norm(g_W_flat).item(),
+                            "mean_grad_norm": mean_grad_norm,
+                            "std_grad_norm": std_grad_norm,
+                            "mu": mu,
+                            "Rcritic_loss": Rcritic_loss.item(),
+                            "Ccritic_loss": Ccritic_loss.item()
+                        }
+    
+                        # --- Log to TensorBoard ---
+                        if writer is not None:
+                            for key, value in self.last_diagnostics.items():
+                                writer.add_scalar(f"Diagnostics/{key}", value, global_step=total_steps)
+    
+                        # --- Print to Console ---
+                        print(f"Batch Stats -> Adv_R mean: {adv_r_raw.mean().item():.4f}, Adv_C mean: {adv_c_raw.mean().item():.4f}")
+                        print(f"               Raw Adv_R mean: {raw_adv_r_mean_val:.4f}, raw std: {raw_adv_r_std_val:.4f}")
+                        print(f"               Raw Adv_C mean: {raw_adv_c_mean_val:.4f}, raw std: {raw_adv_c_std_val:.4f}")
+                        print(f"Actor Stats -> Action Std: {current_std:.4f}")
+                        print(f"               g_J mean_layer norm: {mean_grad_norm:.4f}, log_std norm: {std_grad_norm:.4f}")
+                        print(f"Losses      -> R_Critic: {Rcritic_loss.item():.4f}, C_Critic: {Ccritic_loss.item():.4f}")
+                        print(f"Gradients   |g_J|: {torch.norm(g_J_flat).item():.4f}, |g_W|: {torch.norm(g_W_flat).item():.4f}")
+                        print(f"Step Math   -> theta_star: {theta_star:.4f}, backtracks: {backtrack_step}, final mu: {mu:.6f}")
                         
-                        ratio_diff = new_ratios - ratios
-                        expected_return_increase = (ratio_diff * adv_r_raw).mean().item()
-                        expected_cost_increase = (ratio_diff * adv_c_raw).mean().item()
-                        
-                        # LaTeX: Evaluate \hat{F}^+
-                        predicted_J_scaled = (J_val - expected_return_increase) / self.beta
-                        predicted_W_scaled = (W_val + expected_cost_increase) - self.persistent_eps
-                        F_plus = max(predicted_J_scaled, predicted_W_scaled)
-
-                    # LaTeX: if \hat{F}^+ <= \hat{\tau}
-                    if F_plus <= tau:
-                        break # Accept step
-                    else:
-                        self.actor.load_state_dict(original_actor_weights)
-                        mu = mu / 2.0 # Reject step, shrink step size
-                # ==========================================================
-
-                # Update Critics
-                v_s = self.Rcritic(s[index])
-                Rcritic_loss = F.mse_loss(v_target_r[index], v_s)
-                self.optimizer_Rcritic.zero_grad()
-                Rcritic_loss.backward()
-                if self.use_grad_clip:
-                    torch.nn.utils.clip_grad_norm_(self.Rcritic.parameters(), 0.5)
-                self.optimizer_Rcritic.step()
+                        if self.warm_start_flag != 0:
+                            print(f"Line Search -> F_plus: {F_plus:.4f} <= tau: {tau:.4f} ? {'YES (Accepted)' if F_plus <= tau else 'NO (Rejected)'}")
+                        printed_this_update = True
+    
+            if self.use_lr_decay:
+                self.lr_decay(total_steps)
                 
-                v_cs = self.Ccritic(s[index])
-                Ccritic_loss = F.mse_loss(v_target_c[index], v_cs)
-                self.optimizer_Ccritic.zero_grad()
-                Ccritic_loss.backward()
-                if self.use_grad_clip:
-                    torch.nn.utils.clip_grad_norm_(self.Ccritic.parameters(), 0.5)
-                self.optimizer_Ccritic.step()
-
-        if self.use_lr_decay:
-            self.lr_decay(total_steps)
-
-
+            return getattr(self, 'last_diagnostics', {})
+    
+    
 
 def evaluate_policy(args, env, agent, state_norm=None, reward_scaling=None):
     times = 3
